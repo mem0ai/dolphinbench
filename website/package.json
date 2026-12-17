@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "data": "python3 build_data.py",
-    "docs": "python3 scripts/build_run_docs.py",
+    "docs": "python3 scripts/build_run_docs.py && python3 scripts/build_run_docs.py --validator",
     "db:setup": "node --env-file-if-exists=.env.local scripts/setup-db.mjs",
     "accounts": "node --env-file-if-exists=.env.local scripts/accounts.mjs",
     "dev": "next dev",

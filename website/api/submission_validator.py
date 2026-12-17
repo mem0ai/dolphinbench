@@ -24,12 +24,36 @@ CPU_SECONDS = 180
 WALL_SECONDS = 240
 
 
-def validate_child(archive: Path, runtime: Path) -> dict:
+def _set_rlimit(kind: int, limit: int) -> None:
     import resource
 
-    resource.setrlimit(resource.RLIMIT_AS, (MEMORY_BYTES, MEMORY_BYTES))
-    resource.setrlimit(resource.RLIMIT_CPU, (CPU_SECONDS, CPU_SECONDS))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES))
+    _, hard = resource.getrlimit(kind)
+    bounded = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
+    resource.setrlimit(kind, (bounded, bounded))
+
+
+def _dependency_roots() -> list[str]:
+    """Locate third-party package roots needed by graders when the child runs under `python -I`."""
+    import importlib.util
+
+    roots: list[str] = []
+    for module_name in ('markdown_it', 'mdurl', 'yaml'):
+        spec = importlib.util.find_spec(module_name)
+        if not spec or not spec.origin:
+            continue
+        origin = Path(spec.origin).resolve()
+        root = str(origin.parents[1] if origin.name == '__init__.py' else origin.parent)
+        if root not in roots:
+            roots.append(root)
+    return roots
+
+
+def validate_child(archive: Path, runtime: Path, extra_paths: tuple[Path, ...] = ()) -> dict:
+    import resource
+
+    _set_rlimit(resource.RLIMIT_AS, MEMORY_BYTES)
+    _set_rlimit(resource.RLIMIT_CPU, CPU_SECONDS)
+    _set_rlimit(resource.RLIMIT_FSIZE, MAX_OUTPUT_BYTES)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
     def deny_network(event, args):
@@ -45,6 +69,10 @@ def validate_child(archive: Path, runtime: Path) -> dict:
         if hashlib.sha256((runtime / relative).read_bytes()).hexdigest() != digest:
             raise RuntimeError('Validator code bundle changed')
     sys.path.insert(0, str(runtime))
+    for path in extra_paths:
+        resolved = str(path.resolve())
+        if resolved not in sys.path:
+            sys.path.append(resolved)
     from harness.submission import SubmissionError, read_zip, validate
     releases = json.loads(raw)
     del raw
@@ -62,10 +90,13 @@ def validate_child(archive: Path, runtime: Path) -> dict:
 def run_validation(archive: Path, runtime: Path = RUNTIME, *, timeout: float = WALL_SECONDS) -> dict:
     # Use a fresh interpreter: no database/storage/provider credentials reach it.
     with tempfile.TemporaryDirectory(prefix='dolphinbench-validator-') as directory:
-        with tempfile.TemporaryFile() as output:
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as error_output:
             process = subprocess.Popen(
-                [sys.executable, '-I', str(Path(__file__).resolve()), '--child', str(archive.resolve()), str(runtime.resolve())],
-                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
+                [
+                    sys.executable, '-I', str(Path(__file__).resolve()), '--child',
+                    str(archive.resolve()), str(runtime.resolve()), *_dependency_roots(),
+                ],
+                stdin=subprocess.DEVNULL, stdout=output, stderr=error_output,
                 cwd=directory, env={'HOME': directory, 'PATH': os.defpath, 'PYTHONDONTWRITEBYTECODE': '1'},
                 start_new_session=True,
             )
@@ -77,6 +108,10 @@ def run_validation(archive: Path, runtime: Path = RUNTIME, *, timeout: float = W
                 return {'status': 'queued', 'error_code': 'validation_timeout',
                         'error_message': 'Validation exceeded its time limit. The run remains pending.'}
             if process.returncode:
+                error_output.seek(0)
+                detail = error_output.read(4096).decode('utf-8', errors='replace').strip()
+                tail = detail.splitlines()[-1] if detail else 'no stderr'
+                print(f'Submission validator child failed (exit={process.returncode}): {tail[:300]}', file=sys.stderr)
                 return {'status': 'queued', 'error_code': 'validation_failed',
                         'error_message': 'Validation could not finish. The run remains pending for retry.'}
             output.seek(0)
@@ -227,8 +262,9 @@ class handler(BaseHTTPRequestHandler):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 4 and sys.argv[1] == '--child':
-        print(json.dumps(validate_child(Path(sys.argv[2]), Path(sys.argv[3])), allow_nan=False))
+    if len(sys.argv) >= 4 and sys.argv[1] == '--child':
+        extra_paths = tuple(Path(item) for item in sys.argv[4:])
+        print(json.dumps(validate_child(Path(sys.argv[2]), Path(sys.argv[3]), extra_paths), allow_nan=False))
     else:
         from http.server import HTTPServer
         HTTPServer(('127.0.0.1', int(os.environ.get('PORT', '3113'))), handler).serve_forever()

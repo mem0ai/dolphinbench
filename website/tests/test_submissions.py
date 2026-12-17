@@ -117,6 +117,22 @@ class ValidatorTests(unittest.TestCase):
                         result = worker.run_validation(self.archive(directory), runtime)
                     self.assertEqual(result['status'], expected)
 
+    def test_isolated_child_imports_dependencies_from_external_bundle_dir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory) / 'var_task'
+            (bundle / 'ext_pkg').mkdir(parents=True)
+            (bundle / 'ext_pkg/__init__.py').write_text('VALUE = 42\n')
+            runtime = Path(directory) / 'runtime'
+            shutil.copytree(self.runtime, runtime)
+            target = runtime / 'graders/__init__.py'
+            target.write_text(target.read_text() + '\nimport ext_pkg\nassert ext_pkg.VALUE == 42\n')
+            info = json.loads((runtime / 'build.json').read_text())
+            info['files']['graders/__init__.py'] = hashlib.sha256(target.read_bytes()).hexdigest()
+            (runtime / 'build.json').write_text(json.dumps(info))
+            with patch.object(worker, '_dependency_roots', return_value=[str(bundle)]):
+                result = worker.run_validation(self.archive(directory), runtime)
+            self.assertEqual(result['status'], 'accepted', result)
+
     def test_full_published_release_validates_under_process_limits(self):
         original = submission.write_zip
         def check(path, *args, **kwargs):
